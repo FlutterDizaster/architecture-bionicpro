@@ -1,0 +1,86 @@
+openapi: 3.0.3
+info:
+  title: bionicpro-auth
+  version: 1.0.0
+  description: >
+    BFF для входа через Keycloak. Токены остаются в сервисе, браузер получает только cookie сессии
+    bionicpro_session (HttpOnly, Secure, SameSite=Lax). Фронтенд вызывает его через свой nginx с того же origin.
+servers:
+  - url: http://localhost:3000
+paths:
+  /auth/login:
+    get:
+      operationId: login
+      summary: Начать вход
+      security: []
+      description: Создаёт state и code_verifier, ставит cookie bionicpro_login и отправляет в Keycloak с code_challenge (S256).
+      responses:
+        "302":
+          description: Редирект на страницу входа Keycloak
+  /auth/callback:
+    get:
+      operationId: callback
+      summary: Возврат из Keycloak
+      security: []
+      parameters:
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, required: true, schema: { type: string } }
+        - { name: error, in: query, schema: { type: string }, description: "например access_denied, если пользователь отказал в согласии" }
+      responses:
+        "302":
+          description: >
+            Успех: код обменян на токены вместе с code_verifier, выставлена cookie bionicpro_session, редирект на фронтенд.
+            Ошибка от Keycloak: редирект на фронтенд с ?login_error=..., сессия не создаётся.
+        "400":
+          description: state не совпал с cookie bionicpro_login или вход просрочен
+        "502":
+          description: Keycloak не обменял код
+  /auth/me:
+    get:
+      operationId: me
+      summary: Текущий пользователь
+      description: Проверяет сессию, при необходимости обновляет access_token по refresh_token и выдаёт новый session id.
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: Пользователь и роли realm
+          headers:
+            Set-Cookie: { description: новый bionicpro_session, schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  username: { type: string, example: prothetic1 }
+                  name: { type: string, example: Prothetic One }
+                  roles: { type: array, items: { type: string }, example: [prothetic_user] }
+        "401":
+          description: Нет сессии, сессия истекла или не обновился refresh_token
+  /auth/logout:
+    post:
+      operationId: logout
+      summary: Выход
+      description: Удаляет сессию и завершает её в Keycloak по refresh_token.
+      security: [{ session: [] }]
+      responses:
+        "204":
+          description: Сессия удалена, cookie сброшена
+  /api/{path}:
+    get:
+      operationId: apiProxy
+      summary: Прокси к reports-api
+      description: Проверяет сессию так же, как /auth/me, и передаёт запрос в reports-api с заголовком Authorization Bearer access_token. Префикс /api отрезается. Прокси принимает любой метод, у reports-api сейчас только GET.
+      security: [{ session: [] }]
+      parameters:
+        - { name: path, in: path, required: true, schema: { type: string }, example: reports }
+      responses:
+        "401":
+          description: Нет сессии
+        default:
+          description: Ответ reports-api
+components:
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: bionicpro_session
