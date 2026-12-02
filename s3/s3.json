@@ -1,0 +1,13 @@
+{
+  "identities": [
+    {
+      "name": "reports-api",
+      "credentials": [{ "accessKey": "reports-api", "secretKey": "reports-api-dev-secret" }],
+      "actions": ["Read:reports", "Write:reports", "List:reports", "Tagging:reports", "Admin:reports"]
+    },
+    {
+      "name": "anonymous",
+      "actions": ["Read:reports"]
+    }
+  ]
+}

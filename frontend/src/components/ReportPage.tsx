@@ -33,12 +33,9 @@ const ReportPage: React.FC = () => {
       if (!response.ok) {
         throw new Error(`Report request failed: ${response.status}`);
       }
-      const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `bionicpro-report-${new Date().toISOString().slice(0, 10)}.json`;
-      link.click();
-      URL.revokeObjectURL(url);
+      // API отдаёт ссылку на готовый отчёт в CDN, файл скачивается оттуда
+      const { url } = await response.json();
+      window.location.assign(url);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'An error occurred');
     } finally {

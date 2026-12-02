@@ -12,7 +12,7 @@ docker compose up -d --build
 ```
 
 Фронтенд: http://localhost:3000, Keycloak: http://localhost:8080 (admin / admin), Airflow: http://localhost:8081 (admin / admin),
-ClickHouse: http://localhost:8123 (reports / reports).
+ClickHouse: http://localhost:8123 (reports / reports), CDN: http://localhost:8090.
 При первом входе Keycloak попросит настроить OTP в Google Authenticator или FreeOTP и подтвердить доступ к данным.
 Пользователи realm: `prothetic1`..`prothetic3`, `user1`, `user2`, `admin1`. Пользователи представительства лежат в LDAP:
 `john.doe`, `jane.smith`, `alex.johnson`. Пароли в `keycloak/realm-export.json` и `ldap/config.ldif`.
@@ -62,7 +62,7 @@ BionicPRO, выданные согласия видны и отзываются 
 
 ## Задание 2. Сервис отчётов
 
-Схема: `docs/task2-reports-c4.drawio`.
+Схема: `docs/task2-reports-c4.drawio`, на ней же S3 и CDN из задания 3.
 
 Источники два: CRM DB (`crm/init.sql`, клиенты и их протезы) и база телеметрии (`telemetry/init.sql`, сырые данные
 с чипов). Для стенда телеметрия заполняется за последние три недели. Клиента с учётной записью в Keycloak связывает
@@ -83,6 +83,27 @@ API `reports-api` на Go отвечает на `GET /reports?from=&to=`. Зап
 без роли 403. Конец периода не позже `processed_until`: если попросить данные, которых ещё нет в OLAP, отчёт
 обрежется, и в ответе будет пометка об этом. По умолчанию отдаются последние 30 обработанных дней.
 
-Кнопка «Download Report» во фронтенде скачивает отчёт JSON-файлом.
 
 Запустить DAG сразу, не дожидаясь ночи: `docker compose exec airflow airflow dags trigger reports_mart`.
+
+## Задание 3. Отчёты в S3 и CDN
+
+Образ MinIO из Docker Hub больше не раздаётся, поэтому в роли S3 SeaweedFS: S3 API, один контейнер, ключи в
+`s3/s3.json`. Снаружи S3 не опубликован, файлы отдаёт только CDN.
+
+API больше не собирает отчёт на каждый запрос. Сначала он считает ключ отчёта и смотрит, есть ли такой объект в S3.
+Если есть, сразу отдаёт ссылку на CDN, в ClickHouse не ходит. Если нет, собирает отчёт из витрины, кладёт в S3
+и отдаёт ссылку. Ответ API: `url`, период, `processed_until` и `cached`. Фронтенд переходит по ссылке, файл
+скачивается с заголовком Content-Disposition.
+
+Структура ключей: `reports/<hmac(username)>/<processed_until>/<from>_<to>.json`. HMAC вместо логина нужен, чтобы
+адрес нельзя было подобрать и логин не светился в ссылке. `processed_until` в пути работает как версия: пока ETL
+не обработал новый день, все запросы того же периода попадают в один объект, а после прогона у отчёта новый адрес.
+Поэтому кеш CDN сбрасывать не нужно, старые копии просто перестают запрашиваться. В кеше Nginx они живут до 7 дней
+без обращений, в S3 их удаляет lifecycle-правило через 30 дней.
+
+CDN эмулирует Nginx (`nginx/nginx-cdn.conf`, сервис `cdn` в docker-compose): reverse proxy к S3 с `proxy_cache`,
+кеш 7 дней, `proxy_cache_lock`, чтобы одновременные промахи не били в S3, заголовок `X-Cache-Status`. Пропускает
+только GET и HEAD, листинг бакета закрыт. Ссылка работает без cookie, так что на неё распространяется правило
+«знаешь адрес, можешь скачать». Для отчётов с медицинскими данными в проде я бы раздавал их через подписанные ссылки
+с коротким сроком.

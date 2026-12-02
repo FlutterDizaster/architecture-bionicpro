@@ -44,7 +44,6 @@ type report struct {
 	From           string `json:"from"`
 	To             string `json:"to"`
 	ProcessedUntil string `json:"processed_until"`
-	Note           string `json:"note,omitempty"`
 	Days           []row  `json:"days"`
 }
 
@@ -53,6 +52,7 @@ type server struct {
 	issuer     string
 	audience   string
 	clickhouse string
+	store      *reportStore
 }
 
 func main() {
@@ -66,6 +66,7 @@ func main() {
 		issuer:     env("TOKEN_ISSUER", "http://localhost:8080/realms/reports-realm"),
 		audience:   env("TOKEN_AUDIENCE", "reports-api"),
 		clickhouse: env("CLICKHOUSE_URL", "http://clickhouse:8123"),
+		store:      newReportStore(),
 	}
 	http.HandleFunc("GET /reports", s.reports)
 	addr := env("LISTEN_ADDR", ":8001")
@@ -103,19 +104,45 @@ func (s *server) reports(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// username берём только из проверенного токена, из запроса его не принимаем
 	rep := report{Username: c.PreferredUsername, From: day(from), To: day(to), ProcessedUntil: day(processed), Days: []row{}}
+	resp := link{ProcessedUntil: rep.ProcessedUntil, From: rep.From, To: rep.To}
 	if requested := r.URL.Query().Get("to"); requested != "" && requested > day(processed) {
-		rep.Note = "данные после " + day(processed) + " ещё не обработаны, отчёт обрезан"
+		resp.Note = "данные после " + day(processed) + " ещё не обработаны, отчёт обрезан"
 	}
 
-	// username берём только из проверенного токена, из запроса его не принимаем
-	if err := s.query(&rep, from, to); err != nil {
-		log.Println("clickhouse:", err)
+	// Готовый отчёт за тот же период и ту же версию витрины уже лежит в S3: в OLAP не ходим
+	key := s.store.key(rep)
+	resp.Cached, err = s.store.exists(r.Context(), key)
+	if err != nil {
+		log.Println("s3:", err)
 		http.Error(w, "reports unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if !resp.Cached {
+		if err := s.query(&rep, from, to); err != nil {
+			log.Println("clickhouse:", err)
+			http.Error(w, "reports unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if err := s.store.put(r.Context(), key, rep); err != nil {
+			log.Println("s3:", err)
+			http.Error(w, "reports unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	resp.URL = s.store.cdnURL(key)
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(rep)
+	json.NewEncoder(w).Encode(resp)
+}
+
+type link struct {
+	URL            string `json:"url"`
+	From           string `json:"from"`
+	To             string `json:"to"`
+	ProcessedUntil string `json:"processed_until"`
+	Cached         bool   `json:"cached"`
+	Note           string `json:"note,omitempty"`
 }
 
 // period: по умолчанию последние 30 обработанных дней, конец никогда не позже processed_until
