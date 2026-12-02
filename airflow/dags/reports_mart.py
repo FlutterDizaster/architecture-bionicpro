@@ -1,5 +1,7 @@
-"""Витрина отчётов: клиенты и протезы из CRM + телеметрия за день -> ClickHouse reports.user_prosthesis_daily.
+"""Витрина отчётов: дневные агрегаты телеметрии -> ClickHouse reports.telemetry_daily.
 
+Клиентов и протезы из CRM DAG больше не читает: они приходят в ClickHouse через CDC (Debezium -> Kafka),
+а витрину reports.user_report_daily собирает MaterializedView на каждую вставку телеметрии.
 Берём только закрытые дни (до вчера включительно), начиная с дня после processed_until.
 Если прогон упал, следующий доберёт пропущенные дни сам.
 """
@@ -13,7 +15,7 @@ from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 
 CLICKHOUSE_URL = os.environ.get("CLICKHOUSE_URL", "http://clickhouse:8123")
-MART = "user_prosthesis_daily"
+MART = "user_report_daily"
 FIRST_DAY_LAG = 21  # пустая витрина: берём три недели истории
 
 
@@ -31,54 +33,40 @@ def days_to_process(**_):
     return {"start": start.isoformat(), "end": end.isoformat()} if start <= end else None
 
 
-def extract_crm(**_):
-    rows = PostgresHook(postgres_conn_id="crm_db").get_records("""
-        SELECT p.id, p.serial_number, p.model, c.sso_username, c.full_name, c.country
-        FROM prostheses p JOIN customers c ON c.id = p.customer_id
-    """)
-    return {r[0]: {"serial_number": r[1], "model": r[2], "username": r[3], "customer_name": r[4], "country": r[5]}
-            for r in rows}
-
-
-def extract_telemetry(ti, **_):
-    period = ti.xcom_pull(task_ids="days_to_process")
-    if not period:
-        return []
-    rows = PostgresHook(postgres_conn_id="telemetry_db").get_records("""
-        SELECT prosthesis_id, recorded_at::date AS day,
-               sum(movements), avg(avg_response_ms),
-               percentile_cont(0.95) WITHIN GROUP (ORDER BY avg_response_ms),
-               min(battery_pct), sum(errors)
-        FROM telemetry
-        WHERE recorded_at >= %s AND recorded_at < %s::date + 1
-        GROUP BY prosthesis_id, day
-    """, parameters=(period["start"], period["end"]))
-    return [[r[0], r[1].isoformat(), int(r[2]), float(r[3]), float(r[4]), int(r[5]), int(r[6])] for r in rows]
-
-
-def load_mart(ti, **_):
+def load_telemetry(ti, **_):
     period = ti.xcom_pull(task_ids="days_to_process")
     if not period:
         print("новых закрытых дней нет")
         return
-    crm = {int(k): v for k, v in ti.xcom_pull(task_ids="extract_crm").items()}
-    telemetry = ti.xcom_pull(task_ids="extract_telemetry")
+    # витрину собирает MV через JOIN с CDC-копией CRM; пока снимок CRM не доехал, грузить рано,
+    # иначе дни уйдут в processed_until без строк в витрине. Падаем, Airflow повторит позже
+    for table in ("crm_customers", "crm_prostheses"):
+        if int(ch(f"SELECT count() FROM reports.{table}").strip() or 0) == 0:
+            raise RuntimeError(f"CDC-копия CRM в ClickHouse ещё пустая: {table}")
 
-    lines = []
-    for pid, day, movements, avg_ms, p95_ms, min_battery, errors in telemetry:
-        p = crm.get(pid)
-        if p is None:  # протеза нет в CRM: в отчёт пользователю его не привязать
-            continue
-        lines.append(json.dumps({
-            "username": p["username"], "customer_name": p["customer_name"], "country": p["country"],
-            "prosthesis_id": pid, "serial_number": p["serial_number"], "model": p["model"], "day": day,
-            "movements": movements, "avg_response_ms": avg_ms, "p95_response_ms": p95_ms,
-            "min_battery_pct": min_battery, "errors": errors,
-        }, ensure_ascii=False))
-    if lines:
-        ch("INSERT INTO reports.user_prosthesis_daily FORMAT JSONEachRow", "\n".join(lines).encode())
+    # агрегаты идут из PostgreSQL сразу в ClickHouse, без XCom и метабазы Airflow
+    conn = PostgresHook(postgres_conn_id="telemetry_db").get_conn()
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT prosthesis_id, recorded_at::date AS day,
+                   sum(movements), avg(avg_response_ms),
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY avg_response_ms),
+                   min(battery_pct), sum(errors)
+            FROM telemetry
+            WHERE recorded_at >= %s AND recorded_at < %s::date + 1
+            GROUP BY prosthesis_id, day
+        """, (period["start"], period["end"]))
+        total = 0
+        while rows := cur.fetchmany(10000):
+            lines = [json.dumps({"prosthesis_id": r[0], "day": r[1].isoformat(), "movements": int(r[2]),
+                                 "avg_response_ms": float(r[3]), "p95_response_ms": float(r[4]),
+                                 "min_battery_pct": int(r[5]), "errors": int(r[6])}) for r in rows]
+            # вставка в telemetry_daily запускает MaterializedView, он дописывает витрину user_report_daily
+            ch("INSERT INTO reports.telemetry_daily FORMAT JSONEachRow", "\n".join(lines).encode())
+            total += len(lines)
+    conn.close()
     ch(f"INSERT INTO reports.etl_progress (mart, processed_until) VALUES ('{MART}', '{period['end']}')")
-    print(f"витрина: {len(lines)} строк за {period['start']}..{period['end']}")
+    print(f"телеметрия: {total} строк за {period['start']}..{period['end']}")
 
 
 with DAG(
@@ -87,11 +75,10 @@ with DAG(
     schedule="0 1 * * *",  # раз в сутки, после закрытия дня
     catchup=False,
     max_active_runs=1,
+    default_args={"retries": 5, "retry_delay": timedelta(minutes=1)},
     tags=["reports"],
 ) as dag:
     period = PythonOperator(task_id="days_to_process", python_callable=days_to_process)
-    crm = PythonOperator(task_id="extract_crm", python_callable=extract_crm)
-    telemetry = PythonOperator(task_id="extract_telemetry", python_callable=extract_telemetry)
-    load = PythonOperator(task_id="load_mart", python_callable=load_mart)
+    load = PythonOperator(task_id="load_telemetry", python_callable=load_telemetry)
 
-    period >> [crm, telemetry] >> load
+    period >> load

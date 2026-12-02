@@ -176,7 +176,7 @@ func period(q url.Values, processed time.Time) (time.Time, time.Time, error) {
 }
 
 func (s *server) processedUntil() (time.Time, error) {
-	out, err := s.ch("SELECT max(processed_until) FROM reports.etl_progress FINAL WHERE mart = 'user_prosthesis_daily'", nil)
+	out, err := s.ch("SELECT max(processed_until) FROM reports.etl_progress FINAL WHERE mart = 'user_report_daily'", nil)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -190,7 +190,7 @@ func (s *server) processedUntil() (time.Time, error) {
 func (s *server) query(rep *report, from, to time.Time) error {
 	q := `SELECT any(customer_name) OVER () AS customer_name, prosthesis_id, serial_number, model, day,
 	             movements, avg_response_ms, p95_response_ms, min_battery_pct, errors
-	      FROM reports.user_prosthesis_daily FINAL
+	      FROM reports.user_report_daily FINAL
 	      WHERE username = {u:String} AND day BETWEEN {f:Date} AND {t:Date}
 	      ORDER BY day, prosthesis_id
 	      FORMAT JSONEachRow`

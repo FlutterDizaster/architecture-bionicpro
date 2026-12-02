@@ -30,3 +30,8 @@ INSERT INTO prostheses (customer_id, serial_number, model, installed_at) VALUES
     (3, 'BP-H3-0004', 'BionicHand H3', '2026-06-10'),
     (4, 'BP-H3-0005', 'BionicHand H3', '2026-02-01'),
     (5, 'BP-L1-0006', 'BionicLeg L1', '2026-04-18');
+
+-- CDC: Debezium читает WAL под отдельной ролью, ей нужны только репликация и чтение двух таблиц
+CREATE ROLE debezium WITH LOGIN REPLICATION PASSWORD 'debezium';
+GRANT SELECT ON customers, prostheses TO debezium;
+CREATE PUBLICATION crm_cdc FOR TABLE customers, prostheses;
