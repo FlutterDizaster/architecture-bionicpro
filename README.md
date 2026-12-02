@@ -11,7 +11,8 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Фронтенд: http://localhost:3000, Keycloak: http://localhost:8080 (admin / admin).
+Фронтенд: http://localhost:3000, Keycloak: http://localhost:8080 (admin / admin), Airflow: http://localhost:8081 (admin / admin),
+ClickHouse: http://localhost:8123 (reports / reports).
 При первом входе Keycloak попросит настроить OTP в Google Authenticator или FreeOTP и подтвердить доступ к данным.
 Пользователи realm: `prothetic1`..`prothetic3`, `user1`, `user2`, `admin1`. Пользователи представительства лежат в LDAP:
 `john.doe`, `jane.smith`, `alex.johnson`. Пароли в `keycloak/realm-export.json` и `ldap/config.ldif`.
@@ -58,3 +59,30 @@ BionicPRO, выданные согласия видны и отзываются 
 
 На стенде секреты лежат в `.env`. В целевой схеме их место в хранилище секретов (Vault или Lockbox), оно есть на
 диаграмме.
+
+## Задание 2. Сервис отчётов
+
+Схема: `docs/task2-reports-c4.drawio`.
+
+Источники два: CRM DB (`crm/init.sql`, клиенты и их протезы) и база телеметрии (`telemetry/init.sql`, сырые данные
+с чипов). Для стенда телеметрия заполняется за последние три недели. Клиента с учётной записью в Keycloak связывает
+поле `sso_username`.
+
+DAG `airflow/dags/reports_mart.py` запускается раз в сутки в 01:00. Он берёт закрытые дни после `processed_until`,
+считает по каждому протезу за день число движений, средний и p95 отклик, минимальный заряд и ошибки, добавляет
+клиента и модель из CRM и пишет в ClickHouse. Если прогон упал, следующий доберёт пропущенные дни сам.
+
+Витрина `reports.user_prosthesis_daily` (`clickhouse/init/01-reports.sql`): одна строка на протез за день,
+ReplacingMergeTree с `ORDER BY (username, day, prosthesis_id)` и партициями по месяцам. Отчёт одного пользователя
+читается узким диапазоном по первичному ключу, считать на лету ничего не нужно. Повторная загрузка того же дня
+заменяет строки, а не дублирует их. В `reports.etl_progress` лежит дата, до которой витрина собрана.
+
+API `reports-api` на Go отвечает на `GET /reports?from=&to=`. Запрос приходит через `bionicpro-auth`, сервис
+проверяет подпись токена по JWKS Keycloak, issuer, аудиторию `reports-api` и роль `prothetic_user`. Пользователя
+берёт только из `preferred_username` в токене, поэтому чужой отчёт запросить нельзя. Без сессии ответ 401,
+без роли 403. Конец периода не позже `processed_until`: если попросить данные, которых ещё нет в OLAP, отчёт
+обрежется, и в ответе будет пометка об этом. По умолчанию отдаются последние 30 обработанных дней.
+
+Кнопка «Download Report» во фронтенде скачивает отчёт JSON-файлом.
+
+Запустить DAG сразу, не дожидаясь ночи: `docker compose exec airflow airflow dags trigger reports_mart`.

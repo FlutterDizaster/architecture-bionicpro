@@ -172,7 +172,21 @@
         "consent.screen.text": "BionicPRO получит ваш профиль (имя, email) и роли, чтобы показать отчёты о работе протеза"
       },
       "consentRequired": true,
-      "fullScopeAllowed": false
+      "fullScopeAllowed": false,
+      "protocolMappers": [
+        {
+          "name": "reports-api audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "reports-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
     },
     {
       "clientId": "reports-api",
